@@ -1,9 +1,28 @@
 /**
  * walletProvider.native.ts – Native mobile wallet provider (WalletConnect v2 + Deep Linking)
+ *
+ * One provider instance is created and cached for the app's lifetime.
+ * WalletConnect persists its session in AsyncStorage, so `EthereumProvider.init`
+ * restores a previous MetaMask session without asking the user to approve again.
  */
 import { Linking } from "react-native";
 
-export async function getPlatformProvider(projectId: string, chainId: number): Promise<any> {
+const SEPOLIA_RPC_URL =
+  process.env.EXPO_PUBLIC_SEPOLIA_RPC_URL ?? "https://ethereum-sepolia-rpc.publicnode.com";
+
+let _providerPromise: Promise<any> | null = null;
+
+export function getPlatformProvider(projectId: string, chainId: number): Promise<any> {
+  if (!_providerPromise) {
+    _providerPromise = createProvider(projectId, chainId).catch((err) => {
+      _providerPromise = null; // allow retry after a failed init
+      throw err;
+    });
+  }
+  return _providerPromise;
+}
+
+async function createProvider(projectId: string, chainId: number): Promise<any> {
   if (!projectId) {
     throw new Error("EXPO_PUBLIC_WALLETCONNECT_PROJECT_ID is not configured in .env");
   }
@@ -13,7 +32,10 @@ export async function getPlatformProvider(projectId: string, chainId: number): P
     const provider = await EthereumProvider.init({
       projectId,
       chains: [chainId],
-      optionalChains: [1, chainId],
+      optionalChains: [chainId],
+      // Route read-only RPC traffic (gas, receipts) to our own endpoint
+      // instead of WalletConnect's hosted RPC.
+      rpcMap: { [chainId]: SEPOLIA_RPC_URL },
       showQrModal: false,
       metadata: {
         name: "AgroChain",
@@ -27,7 +49,7 @@ export async function getPlatformProvider(projectId: string, chainId: number): P
       },
     });
 
-    // Automatically deep-link directly into MetaMask Mobile when session URI is generated
+    // Deep-link into MetaMask Mobile whenever a new pairing URI is produced.
     provider.on("display_uri", async (uri: string) => {
       try {
         const metamaskUrl = `metamask://wc?uri=${encodeURIComponent(uri)}`;

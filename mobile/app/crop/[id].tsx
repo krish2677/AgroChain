@@ -25,7 +25,8 @@ import { JourneyTimeline } from "../../components/JourneyTimeline";
 import { CropQRCode } from "../../components/CropQRCode";
 import {
   fetchBatch,
-  fetchJourneyEventsWithTxHashes,
+  fetchJourneyEvents,
+  attachTxHashes,
   addJourneyEvent,
   CropBatch,
   JourneyEvent,
@@ -37,7 +38,7 @@ import {
   formatTimestamp,
   TxState,
 } from "../../services/contract";
-import { getSigner } from "../../services/wallet";
+import { requireSigner } from "../../services/wallet";
 import mockCrops from "../../data/mockCrops.json";
 
 // ─── Colours ──────────────────────────────────────────────────────────────────
@@ -94,13 +95,19 @@ export default function CropDetailScreen() {
     try {
       const [batchData, eventsData] = await Promise.all([
         fetchBatch(batchId),
-        fetchJourneyEventsWithTxHashes(batchId),
+        fetchJourneyEvents(batchId),
       ]);
       setBatch(batchData);
       setEvents(eventsData);
 
       if (!batchData) {
         setError(`Batch "${batchId}" not found on the Sepolia contract. It may not have been seeded yet.`);
+      } else {
+        // Etherscan links are best-effort and slow on a public RPC: show the
+        // timeline now and fill the links in when they arrive.
+        attachTxHashes(batchId, eventsData).then((withHashes) => {
+          if (withHashes.some((e) => e.txHash)) setEvents(withHashes);
+        });
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -120,9 +127,16 @@ export default function CropDetailScreen() {
 
   // ── Add journey event ──────────────────────────────────────────────────────
   const handleAddEvent = async () => {
-    const signer = await getSigner();
-    if (!signer) {
-      Alert.alert("Wallet Required", "Please connect your wallet from the Home screen.");
+    if (!addEventForm.location.trim()) {
+      Alert.alert("Location required", "Please enter where this event took place.");
+      return;
+    }
+
+    let signer;
+    try {
+      ({ signer } = await requireSigner());
+    } catch (e: unknown) {
+      Alert.alert("Wallet Required", e instanceof Error ? e.message : String(e));
       return;
     }
 
@@ -356,7 +370,7 @@ export default function CropDetailScreen() {
           <Text style={styles.actionBtnText}>Generate QR</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.actionBtnGhost} onPress={() => setShowAddEvent(true)}>
+        <TouchableOpacity style={styles.actionBtnGhost} onPress={() => { setTxState({ status: "idle" }); setShowAddEvent(true); }}>
           <Ionicons name="add-circle-outline" size={18} color={C.accent} />
           <Text style={[styles.actionBtnText, { color: C.accent }]}>Add Event</Text>
         </TouchableOpacity>

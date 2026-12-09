@@ -21,19 +21,21 @@ import {
   Alert,
   Linking,
 } from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { CropCard } from "../components/CropCard";
 import {
-  fetchBatch,
+  discoverBatches,
+  waitForBatch,
+  nextBatchId,
   CropBatch,
   registerBatch as contractRegisterBatch,
   TxState,
   getSepoliaExplorerUrl,
 } from "../services/contract";
-import { getSigner } from "../services/wallet";
+import { requireSigner } from "../services/wallet";
+import { isValidBatchId } from "../services/qr";
 import mockCrops from "../data/mockCrops.json";
 
 // ─── Colours ──────────────────────────────────────────────────────────────────
@@ -51,9 +53,6 @@ const C = {
   textDim: "#7D8590",
 };
 
-const DEFAULT_BATCH_IDS = ["AG001", "AG002", "AG003", "AG004", "AG005", "AG006", "AG007"];
-const CUSTOM_BATCHES_KEY = "agrochain_custom_batches";
-
 interface BatchWithMock {
   onChain:  CropBatch | null;
   mock:     (typeof mockCrops.crops)[number] | null;
@@ -61,10 +60,14 @@ interface BatchWithMock {
   error:    string | null;
 }
 
+const todayIso = () => new Date().toISOString().split("T")[0];
+
 export default function CropsScreen() {
   const router = useRouter();
-  const [batchIds, setBatchIds] = useState<string[]>(DEFAULT_BATCH_IDS);
-  const [batches, setBatches] = useState<Record<string, BatchWithMock>>({});
+  // The batch list comes straight from the Sepolia contract; nothing is cached locally.
+  const [chainBatches, setChainBatches] = useState<CropBatch[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [showRegister, setShowRegister] = useState(false);
 
@@ -74,55 +77,25 @@ export default function CropsScreen() {
     cropName:     "",
     farmLocation: "",
     farmerName:   "",
-    harvestDate:  new Date().toISOString().split("T")[0],
+    harvestDate:  todayIso(),
   });
   const [txState, setTxState] = useState<TxState>({ status: "idle" });
 
-  // ── Load custom batch IDs from AsyncStorage ────────────────────────────────
-  useEffect(() => {
-    AsyncStorage.getItem(CUSTOM_BATCHES_KEY).then((val) => {
-      if (val) {
-        try {
-          const parsed = JSON.parse(val);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setBatchIds(Array.from(new Set([...DEFAULT_BATCH_IDS, ...parsed])));
-          }
-        } catch (_) {}
-      }
-    });
+  // ── Fetch all batches from the chain ───────────────────────────────────────
+  const fetchAll = useCallback(async () => {
+    setLoadError(null);
+    try {
+      setChainBatches(await discoverBatches());
+    } catch (err: unknown) {
+      setLoadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
   }, []);
-
-  // ── Fetch all batches ──────────────────────────────────────────────────────
-  const fetchAll = useCallback(async (idsToFetch = batchIds) => {
-    const init: Record<string, BatchWithMock> = {};
-    idsToFetch.forEach((id) => {
-      const mockData = mockCrops.crops.find((c) => c.batchId === id) ?? null;
-      init[id] = { onChain: null, mock: mockData, loading: true, error: null };
-    });
-    setBatches(init);
-
-    await Promise.all(
-      idsToFetch.map(async (id) => {
-        try {
-          const onChain = await fetchBatch(id);
-          setBatches((prev) => ({
-            ...prev,
-            [id]: { ...prev[id], onChain, loading: false, error: null },
-          }));
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setBatches((prev) => ({
-            ...prev,
-            [id]: { ...prev[id], loading: false, error: msg },
-          }));
-        }
-      })
-    );
-  }, [batchIds]);
 
   useEffect(() => {
     fetchAll();
-  }, [batchIds, fetchAll]);
+  }, [fetchAll]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -130,54 +103,68 @@ export default function CropsScreen() {
     setRefreshing(false);
   };
 
+  const openRegister = () => {
+    setTxState({ status: "idle" });
+    setForm((p) => ({ ...p, batchId: nextBatchId(chainBatches.map((b) => b.batchId)) }));
+    setShowRegister(true);
+  };
+
   // ── Register new batch ────────────────────────────────────────────────────
   const handleRegister = async () => {
-    const signer = await getSigner();
-    if (!signer) {
-      Alert.alert("Wallet Required", "Please connect your MetaMask wallet from the Home screen first.");
-      return;
-    }
+    const bId = form.batchId.trim().toUpperCase();
 
-    if (!form.batchId.trim()) {
-      Alert.alert("Required", "Please provide a Batch ID (e.g. AG004).");
+    // Validate first so the wallet is only opened for a transaction that can succeed.
+    if (!isValidBatchId(bId)) {
+      Alert.alert(
+        "Invalid Batch ID",
+        "Use AG followed by at least 3 digits (e.g. AG008). The QR scanner only accepts this format."
+      );
       return;
     }
     if (!form.cropName.trim()) {
       Alert.alert("Required", "Please provide a Crop Name (e.g. Jowar).");
       return;
     }
-
-    const harvestTs = Math.floor(new Date(form.harvestDate).getTime() / 1000);
+    const harvestTs = /^\d{4}-\d{2}-\d{2}$/.test(form.harvestDate.trim())
+      ? Math.floor(new Date(form.harvestDate.trim()).getTime() / 1000)
+      : NaN;
     if (isNaN(harvestTs) || harvestTs <= 0) {
       Alert.alert("Invalid Date", "Please enter a valid harvest date (YYYY-MM-DD).");
       return;
     }
 
-    const bId = form.batchId.trim().toUpperCase();
+    let signer;
+    try {
+      ({ signer } = await requireSigner());
+    } catch (e: unknown) {
+      Alert.alert("Wallet Required", e instanceof Error ? e.message : String(e));
+      return;
+    }
 
     await contractRegisterBatch(
       signer,
       bId,
       form.cropName.trim(),
-      form.farmLocation.trim() || "India",
-      form.farmerName.trim() || "Verified Farmer",
+      form.farmLocation.trim() || "Not provided",
+      form.farmerName.trim() || "Not provided",
       harvestTs,
       (state) => {
         setTxState(state);
         if (state.status === "confirmed") {
-          // Persist the newly created batch
-          setBatchIds((prev) => {
-            const next = Array.from(new Set([...prev, bId]));
-            const custom = next.filter((id) => !DEFAULT_BATCH_IDS.includes(id));
-            AsyncStorage.setItem(CUSTOM_BATCHES_KEY, JSON.stringify(custom)).catch(() => {});
-            return next;
-          });
+          // Refresh the list once the RPC can actually see the new batch.
+          waitForBatch(bId).then(() => fetchAll());
         }
       }
     );
   };
 
-  const data = batchIds.map((id) => ({ id, ...batches[id] }));
+  const data: Array<{ id: string } & BatchWithMock> = chainBatches.map((b) => ({
+    id:      b.batchId,
+    onChain: b,
+    mock:    mockCrops.crops.find((c) => c.batchId === b.batchId) ?? null,
+    loading: false,
+    error:   null,
+  }));
 
   return (
     <View style={styles.container}>
@@ -187,6 +174,25 @@ export default function CropsScreen() {
         data={data}
         keyExtractor={(item) => item.id}
         contentContainerStyle={styles.list}
+        ListEmptyComponent={
+          loading ? (
+            <View style={styles.loadingCard}>
+              <ActivityIndicator color={C.accent} />
+              <Text style={styles.loadingText}>Reading batches from Sepolia…</Text>
+            </View>
+          ) : loadError ? (
+            <View style={styles.errorCard}>
+              <Ionicons name="warning" size={20} color={C.amber} />
+              <Text style={styles.errorText}>Could not load batches</Text>
+              <Text style={styles.errorSub}>{loadError}</Text>
+              <Text style={styles.errorSub}>Pull down to retry.</Text>
+            </View>
+          ) : (
+            <View style={styles.loadingCard}>
+              <Text style={styles.loadingText}>No batches registered on-chain yet.</Text>
+            </View>
+          )
+        }
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={C.accent} />
         }
@@ -199,10 +205,7 @@ export default function CropsScreen() {
         ListFooterComponent={
           <TouchableOpacity
             style={styles.registerBtn}
-            onPress={() => {
-              setTxState({ status: "idle" });
-              setShowRegister(true);
-            }}
+            onPress={openRegister}
           >
             <LinearGradient colors={[C.accent + "22", C.accent + "11"]} style={[StyleSheet.absoluteFill, { borderRadius: 14 }]} pointerEvents="none" />
             <Ionicons name="add-circle" size={20} color={C.accent} />
@@ -373,7 +376,7 @@ export default function CropsScreen() {
                     cropName: "",
                     farmLocation: "",
                     farmerName: "",
-                    harvestDate: new Date().toISOString().split("T")[0],
+                    harvestDate: todayIso(),
                   });
                   fetchAll();
                 }}

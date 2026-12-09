@@ -24,8 +24,8 @@ import {
   shortenAddress,
   isSepoliaNetwork,
   switchToSepolia,
-  WalletState,
 } from "../services/wallet";
+import { useWallet } from "../services/useWallet";
 import { CONTRACT_ADDRESS_PUBLIC, getSepoliaExplorerUrl } from "../services/contract";
 
 const { width } = Dimensions.get("window");
@@ -52,7 +52,7 @@ export default function HomeScreen() {
   const slideAnim = useRef(new Animated.Value(30)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
 
-  const [walletState, setWalletState] = useState<WalletState>({ status: "disconnected" });
+  const walletState = useWallet();
 
   // ── Entry animation ────────────────────────────────────────────────────────
   useEffect(() => {
@@ -71,21 +71,10 @@ export default function HomeScreen() {
   }, []);
 
   // ── Wallet actions ─────────────────────────────────────────────────────────
-  const handleConnect = async () => {
-    try {
-      await connectWallet(setWalletState);
-    } catch (e: any) {
-      setWalletState({ status: "error", error: e?.message || "Failed to connect" });
-    }
-  };
-
-  const handleDisconnect = async () => {
-    await disconnectWallet(setWalletState);
-  };
-
-  const handleSwitchNetwork = async () => {
-    await switchToSepolia(setWalletState);
-  };
+  // State updates arrive through useWallet(); these just trigger the actions.
+  const handleConnect       = () => connectWallet();
+  const handleDisconnect    = () => disconnectWallet();
+  const handleSwitchNetwork = () => switchToSepolia();
 
   // ── Status helpers ─────────────────────────────────────────────────────────
   const networkOk    = isSepoliaNetwork(walletState.chainId);

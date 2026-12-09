@@ -5,8 +5,15 @@ import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { StyleSheet } from "react-native";
+import { useEffect } from "react";
+import { restoreWallet } from "../services/wallet";
 
 export default function RootLayout() {
+  // Re-attach a previously approved MetaMask session so the user isn't asked to reconnect.
+  useEffect(() => {
+    void restoreWallet();
+  }, []);
+
   return (
     <GestureHandlerRootView style={styles.root}>
       <StatusBar style="light" backgroundColor="#0D1117" />
