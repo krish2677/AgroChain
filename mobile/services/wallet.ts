@@ -6,10 +6,15 @@
  *
  * The app requests wallet approval for EVERY write transaction and waits for
  * on-chain confirmation before updating state.
+ *
+ * Connection state lives here (module scope) so every screen sees the same
+ * wallet. Screens read it with `useWallet()` (see useWallet.ts) or call
+ * `requireSigner()` before a write, which connects on demand.
  */
 
 import { ethers, BrowserProvider } from "ethers";
-import { Linking, Platform } from "react-native";
+import { Linking } from "react-native";
+import { getPlatformProvider } from "./walletProvider";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -28,251 +33,272 @@ export interface WalletState {
   error?:    string;
 }
 
+type Listener = (state: WalletState) => void;
+
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 export const SEPOLIA_CHAIN_ID = 11155111;
-export const SEPOLIA_CHAIN_HEX = "0xAA36A7";
+export const SEPOLIA_CHAIN_HEX = "0xaa36a7";
 
 const WC_PROJECT_ID =
   process.env.EXPO_PUBLIC_WALLETCONNECT_PROJECT_ID ?? "";
 
-// ─── WalletConnect v2 Session (lazy-loaded to avoid native module issues on web) ─
+const SEPOLIA_RPC_URL =
+  process.env.EXPO_PUBLIC_SEPOLIA_RPC_URL ?? "https://ethereum-sepolia-rpc.publicnode.com";
 
-import { getPlatformProvider } from "./walletProvider";
+// ─── Module state ─────────────────────────────────────────────────────────────
 
-let _web3Provider: BrowserProvider | null = null;
-let _wcProvider: any = null;
+let _state: WalletState = { status: "disconnected" };
+const _listeners = new Set<Listener>();
 
-interface EIP1193Provider {
-  request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-  on?: (event: string, handler: (...args: unknown[]) => void) => void;
-  removeListener?: (event: string, handler: (...args: unknown[]) => void) => void;
-  enable?: () => Promise<string[]>;
-  chainId?: number;
+let _provider: any = null;          // EIP-1193 provider (WalletConnect on native)
+let _boundProvider: any = null;     // provider we have attached event handlers to
+let _connecting: Promise<WalletState> | null = null;
+
+function publish(next: WalletState, extra?: Listener): WalletState {
+  _state = next;
+  _listeners.forEach((l) => l(next));
+  extra?.(next);
+  return next;
+}
+
+export function getWalletState(): WalletState {
+  return _state;
+}
+
+export function subscribeWallet(listener: Listener): () => void {
+  _listeners.add(listener);
+  return () => { _listeners.delete(listener); };
+}
+
+// ─── Provider helpers ─────────────────────────────────────────────────────────
+
+function parseChainId(raw: unknown): number {
+  if (typeof raw === "string") {
+    return raw.startsWith("0x") ? parseInt(raw, 16) : parseInt(raw, 10);
+  }
+  return Number(raw ?? 0);
+}
+
+function readAccounts(p: any): string[] {
+  if (Array.isArray(p?.accounts) && p.accounts.length > 0) return p.accounts;
+  const fromSession: string[] | undefined = p?.session?.namespaces?.eip155?.accounts;
+  if (fromSession?.length) return fromSession.map((a) => a.split(":").pop() || a);
+  return [];
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Rebuilds the public wallet state from whatever the provider currently
+ * reports. Called after connect, restore, and on every provider event, so the
+ * signer always matches the active account and network.
+ */
+async function syncFromProvider(extra?: Listener): Promise<WalletState> {
+  const p = _provider;
+  if (!p) return publish({ status: "disconnected" }, extra);
+
+  const accounts = readAccounts(p);
+  if (accounts.length === 0) return publish({ status: "disconnected" }, extra);
+
+  const address = accounts[0];
+  const chainId = parseChainId(p.chainId);
+
+  if (chainId !== SEPOLIA_CHAIN_ID) {
+    return publish(
+      {
+        status: "wrong_network",
+        address,
+        chainId,
+        error:  `Please switch MetaMask to Sepolia (chainId ${SEPOLIA_CHAIN_ID}). Current: ${chainId}`,
+      },
+      extra
+    );
+  }
+
+  try {
+    const browser = new BrowserProvider(
+      p,
+      ethers.Network.from(SEPOLIA_CHAIN_ID),
+      { staticNetwork: ethers.Network.from(SEPOLIA_CHAIN_ID) }
+    );
+    const signer = await browser.getSigner(address);
+    return publish({ status: "connected", address, chainId, signer }, extra);
+  } catch (err) {
+    return publish({ status: "error", address, chainId, error: errMessage(err) }, extra);
+  }
+}
+
+function bindProviderEvents(p: any): void {
+  if (_boundProvider === p || typeof p?.on !== "function") return;
+  _boundProvider = p;
+
+  p.on("accountsChanged", () => { void syncFromProvider(); });
+  p.on("chainChanged",    () => { void syncFromProvider(); });
+  p.on("session_delete",  () => { publish({ status: "disconnected" }); });
+  p.on("disconnect",      () => { publish({ status: "disconnected" }); });
+}
+
+async function loadProvider(): Promise<any> {
+  if (!_provider) {
+    _provider = await getPlatformProvider(WC_PROJECT_ID, SEPOLIA_CHAIN_ID);
+    bindProviderEvents(_provider);
+  }
+  return _provider;
+}
+
+// ─── Restore a previous session (call once at app start) ─────────────────────
+
+export async function restoreWallet(): Promise<WalletState> {
+  if (_state.status === "connected" || _state.status === "connecting") return _state;
+  try {
+    const p = await loadProvider();
+    // WalletConnect re-hydrates its persisted session during init.
+    if (readAccounts(p).length > 0) return await syncFromProvider();
+  } catch (err) {
+    // Silent: the user can still connect manually.
+    console.warn("[wallet] restore skipped:", errMessage(err));
+  }
+  return _state;
 }
 
 // ─── Connect Wallet ───────────────────────────────────────────────────────────
 
-export async function connectWallet(
-  onStateChange: (state: WalletState) => void
-): Promise<WalletState> {
-  onStateChange({ status: "connecting" });
+export function connectWallet(onStateChange?: Listener): Promise<WalletState> {
+  if (_connecting) return _connecting.then((s) => { onStateChange?.(s); return s; });
 
-  try {
-    const provider: EIP1193Provider = await getPlatformProvider(WC_PROJECT_ID, SEPOLIA_CHAIN_ID);
-    _wcProvider = provider;
-
-    const anyProvider = provider as any;
-    if (typeof anyProvider.connect === "function" && !anyProvider.connected) {
-      await anyProvider.connect();
-    }
-
-    let accounts: string[] = [];
-    if (Array.isArray(anyProvider.accounts) && anyProvider.accounts.length > 0) {
-      accounts = anyProvider.accounts;
-    } else if (anyProvider.session?.namespaces?.eip155?.accounts?.length) {
-      accounts = anyProvider.session.namespaces.eip155.accounts.map((acc: string) => acc.split(":").pop() || acc);
-    } else if (provider.request) {
-      try {
-        accounts = (await provider.request({ method: "eth_accounts" })) as string[];
-      } catch (_) {
-        accounts = [];
-      }
-    }
-
-    if (!accounts || accounts.length === 0) {
-      throw new Error("No accounts returned from wallet.");
-    }
-
-    const address = accounts[0];
-    let rawChainId: any = anyProvider.chainId;
-    if (!rawChainId && anyProvider.session?.namespaces?.eip155?.chains?.length) {
-      const caipChain = anyProvider.session.namespaces.eip155.chains[0];
-      if (caipChain) {
-        rawChainId = caipChain.split(":")[1];
-      }
-    }
-    if (!rawChainId && provider.request) {
-      rawChainId = await provider.request({ method: "eth_chainId" }).catch(() => null);
-    }
-    const chainId = typeof rawChainId === "string"
-      ? (rawChainId.startsWith("0x") ? parseInt(rawChainId, 16) : parseInt(rawChainId, 10))
-      : Number(rawChainId || SEPOLIA_CHAIN_ID);
-
-    // Wrap in ethers BrowserProvider
-    _web3Provider = new BrowserProvider(provider as any, {
-      chainId: SEPOLIA_CHAIN_ID,
-      name:    "sepolia",
-    });
-    let signer: ethers.Signer | undefined = undefined;
+  _connecting = (async () => {
+    publish({ status: "connecting" }, onStateChange);
     try {
-      signer = await _web3Provider.getSigner();
-    } catch (_) {}
+      const p = await loadProvider();
 
-    // Bind real-time wallet events
-    anyProvider.on?.("accountsChanged", (accs: string[]) => {
-      if (accs && accs.length > 0) {
-        onStateChange({
-          status: "connected",
-          address: accs[0],
-          chainId,
-          signer,
-        });
-      } else {
-        onStateChange({ status: "disconnected" });
+      if (readAccounts(p).length === 0) {
+        if (typeof p.connect === "function") {
+          await p.connect();                                   // WalletConnect → opens MetaMask
+        } else if (typeof p.request === "function") {
+          await p.request({ method: "eth_requestAccounts" });  // injected browser wallet
+        }
       }
-    });
 
-    anyProvider.on?.("chainChanged", (chain: any) => {
-      const cid = typeof chain === "string"
-        ? (chain.startsWith("0x") ? parseInt(chain, 16) : parseInt(chain, 10))
-        : Number(chain);
-      if (cid !== SEPOLIA_CHAIN_ID) {
-        onStateChange({
-          status: "wrong_network",
-          address,
-          chainId: cid,
-          error: `Please switch to Sepolia (chainId ${SEPOLIA_CHAIN_ID}). Current: ${cid}`,
-        });
-      } else {
-        onStateChange({
-          status: "connected",
-          address,
-          chainId: cid,
-          signer,
-        });
+      // Injected providers do not expose `accounts`; ask them once.
+      if (readAccounts(p).length === 0 && typeof p.request === "function") {
+        const accs = (await p.request({ method: "eth_accounts" }).catch(() => [])) as string[];
+        if (accs.length > 0) p.accounts = accs;
       }
-    });
 
-    anyProvider.on?.("disconnect", () => {
-      onStateChange({ status: "disconnected" });
-    });
-
-    if (chainId !== SEPOLIA_CHAIN_ID) {
-      const state: WalletState = {
-        status:  "wrong_network",
-        address,
-        chainId,
-        error:   `Please switch to Sepolia (chainId ${SEPOLIA_CHAIN_ID}). Current: ${chainId}`,
-      };
-      onStateChange(state);
-      return state;
+      if (readAccounts(p).length === 0) throw new Error("No accounts returned from wallet.");
+      return await syncFromProvider(onStateChange);
+    } catch (err: unknown) {
+      const msg = errMessage(err);
+      return publish(
+        {
+          status: "error",
+          error:  /user (closed|rejected|denied)|rejected/i.test(msg) ? "Connection cancelled." : msg,
+        },
+        onStateChange
+      );
+    } finally {
+      _connecting = null;
     }
+  })();
 
-    const state: WalletState = {
-      status:  "connected",
-      address,
-      chainId,
-      signer,
-    };
-    onStateChange(state);
-    return state;
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    const state: WalletState = {
-      status: "error",
-      error:  msg.includes("User closed") ? "Connection cancelled." : msg,
-    };
-    onStateChange(state);
-    return state;
-  }
+  return _connecting;
 }
 
 // ─── Disconnect Wallet ────────────────────────────────────────────────────────
 
-export async function disconnectWallet(
-  onStateChange: (state: WalletState) => void
-): Promise<void> {
+export async function disconnectWallet(onStateChange?: Listener): Promise<void> {
   try {
-    if (_wcProvider) {
-      const p = _wcProvider as { disconnect?: () => Promise<void> };
-      await p.disconnect?.();
-    }
+    await _provider?.disconnect?.();
   } catch (_) {
     // Ignore disconnect errors
   } finally {
-    _wcProvider      = null;
-    _web3Provider    = null;
-    onStateChange({ status: "disconnected" });
+    publish({ status: "disconnected" }, onStateChange);
   }
 }
 
 // ─── Switch to Sepolia ────────────────────────────────────────────────────────
 
-export async function switchToSepolia(
-  onStateChange: (state: WalletState) => void
-): Promise<void> {
+export async function switchToSepolia(onStateChange?: Listener): Promise<void> {
+  const p = _provider;
+  if (!p) {
+    publish({ status: "error", error: "No wallet connected." }, onStateChange);
+    return;
+  }
+
+  const switchChain = () =>
+    p.request({ method: "wallet_switchEthereumChain", params: [{ chainId: SEPOLIA_CHAIN_HEX }] });
+
   try {
-    const wcProvider = _wcProvider as EIP1193Provider | null;
-    if (!wcProvider) throw new Error("No wallet connected.");
-
-    await wcProvider.request({
-      method: "wallet_switchEthereumChain",
-      params: [{ chainId: SEPOLIA_CHAIN_HEX }],
-    });
-
-    let accounts: string[] = [];
-    if (wcProvider.request) {
-      accounts = (await wcProvider.request({ method: "eth_accounts" })) as string[];
+    try {
+      await switchChain();
+    } catch (err: unknown) {
+      const msg = errMessage(err);
+      const code = (err as { code?: number })?.code;
+      if (code === 4902 || msg.includes("4902") || /unrecognized chain/i.test(msg)) {
+        await addSepoliaNetwork(p);
+        await switchChain();
+      } else {
+        throw err;
+      }
     }
-    _web3Provider = new BrowserProvider(wcProvider as any, {
-      chainId: SEPOLIA_CHAIN_ID,
-      name:    "sepolia",
-    });
-    const signer = await _web3Provider.getSigner();
-    onStateChange({
-      status: "connected",
-      address: accounts[0],
-      chainId: SEPOLIA_CHAIN_ID,
-      signer,
-    });
+    // WalletConnect updates p.chainId on the wallet's chainChanged event;
+    // reflect the switch immediately if that event has not landed yet.
+    if (parseChainId(p.chainId) !== SEPOLIA_CHAIN_ID) p.chainId = SEPOLIA_CHAIN_ID;
+    await syncFromProvider(onStateChange);
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // Chain not added – try adding it
-    if (msg.includes("4902") || msg.includes("Unrecognized chain")) {
-      await addSepoliaNetwork();
-    } else {
-      onStateChange({ status: "error", error: msg });
-    }
+    publish(
+      { ..._state, status: "wrong_network", error: `Could not switch network: ${errMessage(err)}` },
+      onStateChange
+    );
   }
 }
 
-async function addSepoliaNetwork(): Promise<void> {
-  const wcProvider = _wcProvider as EIP1193Provider | null;
-  if (!wcProvider) return;
-
-  await wcProvider.request({
+async function addSepoliaNetwork(p: any): Promise<void> {
+  await p.request({
     method: "wallet_addEthereumChain",
     params: [
       {
-        chainId:         SEPOLIA_CHAIN_HEX,
-        chainName:       "Sepolia Testnet",
-        nativeCurrency:  { name: "Ether", symbol: "ETH", decimals: 18 },
-        rpcUrls:         ["https://rpc.sepolia.org"],
+        chainId:           SEPOLIA_CHAIN_HEX,
+        chainName:         "Sepolia Testnet",
+        nativeCurrency:    { name: "Sepolia Ether", symbol: "ETH", decimals: 18 },
+        rpcUrls:           [SEPOLIA_RPC_URL],
         blockExplorerUrls: ["https://sepolia.etherscan.io"],
       },
     ],
   });
 }
 
-// ─── Get current signer (after connection) ────────────────────────────────────
+// ─── Signer access ────────────────────────────────────────────────────────────
 
+/** Current signer, or null unless a wallet is connected on Sepolia. */
 export async function getSigner(): Promise<ethers.Signer | null> {
-  if (!_web3Provider) return null;
-  try {
-    return await _web3Provider.getSigner();
-  } catch {
-    return null;
-  }
+  return _state.status === "connected" && _state.signer ? _state.signer : null;
 }
 
-// ─── Deep-link to MetaMask Mobile (fallback for non-WC flow) ─────────────────
+/**
+ * Returns a ready-to-use Sepolia signer, connecting the wallet (and switching
+ * network) first if needed. Throws an Error with a user-facing message.
+ */
+export async function requireSigner(): Promise<{ signer: ethers.Signer; address: string }> {
+  if (_state.status !== "connected" && _state.status !== "wrong_network") {
+    await connectWallet();
+  }
+  if (_state.status === "wrong_network") {
+    await switchToSepolia();
+  }
+  if (_state.status !== "connected" || !_state.signer || !_state.address) {
+    throw new Error(_state.error ?? "Wallet not connected. Connect MetaMask and try again.");
+  }
+  return { signer: _state.signer, address: _state.address };
+}
+
+// ─── Deep-link to MetaMask Mobile ────────────────────────────────────────────
 
 export function openMetaMaskMobile(): void {
-  const url =
-    Platform.OS === "ios"
-      ? "metamask://"
-      : "metamask://";
+  const url = "metamask://";
   Linking.canOpenURL(url).then((can) => {
     if (can) Linking.openURL(url);
     else Linking.openURL("https://metamask.io/download/");
@@ -288,8 +314,5 @@ export function shortenAddress(address: string): string {
 
 export function isSepoliaNetwork(chainId: any): boolean {
   if (!chainId) return false;
-  const num = typeof chainId === "string"
-    ? (chainId.startsWith("0x") ? parseInt(chainId, 16) : parseInt(chainId, 10))
-    : Number(chainId);
-  return num === SEPOLIA_CHAIN_ID;
+  return parseChainId(chainId) === SEPOLIA_CHAIN_ID;
 }
